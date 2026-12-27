@@ -16,7 +16,9 @@ import base64
 import importlib.util
 import json
 import os
+import secrets
 import shlex
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -33,6 +35,14 @@ from cua_speedrun.envs.keyboard import keyboard_script as _keyboard_script
 
 # The boot namespace's PID, written by the env-plane's boot step.
 SYSTEMD_PID_FILE = "/run/osworld-systemd.pid"
+# A run that sets ENV_VNC=1 gets this desktop served over VNC, for an agent
+# that works on a real screen outside the sandbox. The launcher sets VNC_ENV,
+# adds x11vnc to the sandbox image, opens VNC_PORT and writes the port's
+# public host:port to VNC_ADDRESS_FILE. Observations then carry the address
+# and password as meta["vnc_url"].
+VNC_ENV = "CS_NATIVE_VNC"
+VNC_PORT = 5900
+VNC_ADDRESS_FILE = "/tmp/cs_vnc_address"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _OSWORLD_SERVICE = "osworld.service"
 _OSWORLD_READY_COMMAND = (
@@ -66,7 +76,9 @@ class ModalNativeAdapter(EnvAdapter):
         desktop_uid: int = 1000,
         display: str = ":0",
         settle_sec: float = 0.3,
+        vnc_password: str | None = None,
     ) -> None:
+        self.vnc_password = vnc_password
         self.user = desktop_user
         self.uid = desktop_uid
         self.display = display
@@ -119,7 +131,11 @@ class ModalNativeAdapter(EnvAdapter):
             png = handle.read()
         if png[:8] != _PNG_MAGIC:
             raise RuntimeError("scrot did not produce a PNG")
-        return Observation(png=png, meta={"resolution": self._geometry()})
+        meta: dict[str, Any] = {"resolution": self._geometry()}
+        if self.vnc_password:
+            address = Path(VNC_ADDRESS_FILE).read_text().strip()
+            meta["vnc_url"] = f"vnc://:{self.vnc_password}@{address}"
+        return Observation(png=png, meta=meta)
 
     def _geometry(self) -> list[int]:
         result = self._run_user("xdotool getdisplaygeometry", timeout=15)
@@ -478,6 +494,73 @@ def run_pre_task_setup(pid: str, env_dir: str, gym_task_id: str) -> None:
     )
 
 
+def start_vnc(pid: str, user: str, workdir: Path, wait_sec: float = 60.0) -> str:
+    """Serve the desktop's own Xorg display over VNC and return the password.
+
+    x11vnc runs in this sandbox, outside the booted guest, so nothing is added
+    to the guest's filesystem or process list. The guest shares this sandbox's
+    network and IPC namespaces, so x11vnc reaches display :0 over its abstract
+    socket. It is the same desktop that observations, actions, setup hooks and
+    verifiers use. Every input event a VNC client sends is written with the
+    sandbox clock to episode/vnc_input.log, which the run's artifacts include.
+    """
+    uid = subprocess.run(
+        _ns(pid) + ["id", "-u", user], capture_output=True, text=True,
+        timeout=30, check=True, env=_guest_process_environment(),
+    ).stdout.strip()
+    state = Path("/tmp/cs_vnc")
+    state.mkdir(mode=0o700, exist_ok=True)
+    password = secrets.token_urlsafe(6)[:8]  # VNC auth reads at most 8 characters
+    subprocess.run(
+        ["x11vnc", "-storepasswd", password, str(state / "passwd")],
+        capture_output=True, timeout=30, check=True,
+    )
+    input_log = workdir / "episode" / "vnc_input.log"
+    input_log.parent.mkdir(parents=True, exist_ok=True)
+    (state / "input_logger.py").write_text(
+        "import sys, time\n"
+        f"with open({str(input_log)!r}, 'a', buffering=1) as out:\n"
+        "    for line in sys.stdin:\n"
+        "        out.write(f'{time.time():.4f} {line}')\n"
+    )
+    log = state / "x11vnc.log"
+    subprocess.run(
+        [
+            "x11vnc", "-display", ":0",
+            "-auth", f"/proc/{pid}/root/run/user/{uid}/gdm/Xauthority",
+            "-rfbport", str(VNC_PORT), "-rfbauth", str(state / "passwd"),
+            "-forever", "-shared",
+            # Press the plain key for each character and let the client's
+            # Shift events decide its case. A client that sends keys in a
+            # burst can report a letter in the wrong case, while its Shift
+            # presses and releases still arrive in the right order.
+            "-nomodtweak",
+            # Send screen changes as they happen: X DAMAGE reports changed
+            # areas, updates are not held back, and polling never slows down.
+            "-xdamage", "-defer", "0", "-wait", "5", "-nonap",
+            # tee: injects each event as usual and also copies it to the logger.
+            "-pipeinput", f"tee:python3 -u {state / 'input_logger.py'}",
+            "-bg", "-o", str(log),
+        ],
+        # Not captured: the logger inherits these descriptors and keeps them
+        # open, so a captured pipe would never reach end of file.
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=60, check=False,
+    )
+    deadline = time.monotonic() + wait_sec
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", VNC_PORT), timeout=5) as conn:
+                if conn.recv(12).startswith(b"RFB "):
+                    return password
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            tail = log.read_text(errors="replace")[-2000:] if log.is_file() else ""
+            raise RuntimeError(f"x11vnc did not answer on port {VNC_PORT}: {tail}")
+        time.sleep(1)
+
+
 def scrub_privileged(pid: str) -> None:
     """Delete verifier/task material from the guest-visible task tree before the
     clock arms, the modal-native analog of scrub_guest_privileged_material."""
@@ -585,10 +668,15 @@ class ModalNativeBackend(Backend):
         print(f"[modal-native] desktop up (systemd pid {pid})", flush=True)
 
         run_pre_task_setup(pid, env_dir, task_id)
+        vnc_password = None
+        if os.environ.get(VNC_ENV) == "1":
+            vnc_password = start_vnc(pid, self.desktop_user, Path(workdir))
+            print(f"[modal-native] VNC serving on port {VNC_PORT}", flush=True)
 
         settle_sec = float(env_spec.get("action_settle_ms", 5000)) / 1000.0
         adapter = ModalNativeAdapter(
-            desktop_user=self.desktop_user, settle_sec=settle_sec
+            desktop_user=self.desktop_user, settle_sec=settle_sec,
+            vnc_password=vnc_password,
         )
         entrypoint = env_spec.get("native_adapter_entrypoint")
         if entrypoint:

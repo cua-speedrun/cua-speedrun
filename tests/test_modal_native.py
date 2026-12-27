@@ -173,6 +173,23 @@ def test_adapter_maps_actions_without_touching_the_desktop(monkeypatch) -> None:
     assert _keyboard_payload(calls[2]) == {"keys": ["ctrl", "s"]}
 
 
+def test_observation_carries_the_vnc_address_only_when_vnc_is_on(monkeypatch, tmp_path) -> None:
+    # The address reaches an agent through the observation it already asks for.
+    screenshot = tmp_path / "obs.png"
+    screenshot.write_bytes(modal_native._PNG_MAGIC)
+    address = tmp_path / "address"
+    address.write_text("r1.modal.host:12345\n")
+    monkeypatch.setattr(modal_native, "VNC_ADDRESS_FILE", str(address))
+    for password, vnc_url in ((None, None), ("secret", "vnc://:secret@r1.modal.host:12345")):
+        adapter = ModalNativeAdapter(desktop_user="user", vnc_password=password)
+        adapter._obs_path_outer = str(screenshot)
+        monkeypatch.setattr(adapter, "_run_user", lambda cmd, timeout=60: None)
+        monkeypatch.setattr(adapter, "_geometry", lambda: [1920, 1080])
+        meta = adapter.observe().meta
+        assert meta["resolution"] == [1920, 1080]
+        assert meta.get("vnc_url") == vnc_url
+
+
 def test_launch_env_carries_the_env_plane_contract() -> None:
     import json as _json
 

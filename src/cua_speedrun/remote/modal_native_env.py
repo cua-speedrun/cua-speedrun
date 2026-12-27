@@ -27,6 +27,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Mapping
 
+from cua_speedrun.envs.modal_native import VNC_ADDRESS_FILE, VNC_ENV, VNC_PORT
 from cua_speedrun.remote import osworld_modal_base as base
 
 _CS_PACKAGE = Path(__file__).resolve().parents[1]  # the cua_speedrun package dir
@@ -164,8 +165,15 @@ def create_modal_native_env_sandbox(
         cache = modal.Dict.from_name(base.BASE_IMAGE_DICT_NAME, create_if_missing=True)
         image_id = resolve_base_image_id(cache)
 
+    # A run asks for a VNC server on the task desktop with ENV_VNC=1. x11vnc
+    # goes into the sandbox image only for such runs, outside the guest
+    # rootfs, so the desktop image and its provenance stay unchanged.
+    vnc = {**os.environ, **dict(runtime_env or {})}.get("ENV_VNC") == "1"
+    image = modal.Image.from_id(image_id)
+    if vnc:
+        image = image.apt_install("x11vnc")
     image = (
-        modal.Image.from_id(image_id)
+        image
         .add_local_dir(str(_CS_PACKAGE), remote_path="/opt/cs/cua_speedrun")
         .add_local_dir(str(env_local_dir), remote_path="/envs/env")
     )
@@ -186,6 +194,9 @@ def create_modal_native_env_sandbox(
         # /dev/kvm is requested or used; nothing is nested-virtualized.
         experimental_options={"vm_runtime": True},
     )
+    if vnc:
+        create_kwargs["unencrypted_ports"] = [VNC_PORT]
+        env[VNC_ENV] = "1"
     runtime = _host_runtime(env_local_dir)
     available = {**os.environ, **dict(runtime_env or {})}
     forwarded = {
@@ -223,7 +234,13 @@ def create_modal_native_env_sandbox(
         **create_kwargs,
     )
     try:
-        base_url = sandbox.tunnels(timeout=300)[gateway_port].url.rstrip("/")
+        tunnels = sandbox.tunnels(timeout=300)
+        base_url = tunnels[gateway_port].url.rstrip("/")
+        if vnc:
+            # Only the launcher learns the port's public address. The env
+            # plane reads it from this file when it builds an observation.
+            host, port = tunnels[VNC_PORT].tcp_socket
+            sandbox.exec("bash", "-c", f"echo {host}:{port} > {VNC_ADDRESS_FILE}").wait()
     except BaseException:
         # Sandbox.create succeeds even when the sandbox can never start (for
         # example a region with no capacity); tunnels() is where that surfaces.
