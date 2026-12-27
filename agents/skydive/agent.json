@@ -1,0 +1,10 @@
+{
+  "description": "Skydive in the ChatGPT Mac app completing the task over VNC. The agent hands the task and the desktop's VNC address to a Mac through a Modal Queue, where mac_driver.py runs Skydive, and ends the episode when the Mac reports the Screen Sharing window closed.",
+  "required_environment_variables": [
+    "ENV_VNC",
+    "SKYDIVE_MODAL_TOKEN_ID",
+    "SKYDIVE_MODAL_TOKEN_SECRET",
+    "SKYDIVE_QUEUE_ENVIRONMENT"
+  ],
+  "gpu": null
+}
